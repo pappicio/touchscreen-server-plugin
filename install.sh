@@ -2,6 +2,20 @@
 #!/opt/bin/sh
 set -eu
 
+# opencreator-mdns provides opencreatorsoc.local / opencreatorsbc.local.
+# New install: required. Update of an installed plugin: only a warning.
+PLUGINS_DIR="$(dirname -- "${OC_PLUGIN_DIR:-/usr/data/opencreator/plugins/this}")"
+if [ ! -f "$PLUGINS_DIR/opencreator-mdns/opencreator-plugin.json" ]; then
+    if [ "${1:-}" = "--update" ]; then
+        echo "WARNING: opencreator-mdns is not installed. Install it with:"
+        echo "  oc-plugin install https://github.com/pappicio/opencreator-mdns"
+    else
+        echo "ERROR: opencreator-mdns is required. Install it first, then retry:"
+        echo "  oc-plugin install https://github.com/pappicio/opencreator-mdns"
+        exit 1
+    fi
+fi
+
 PLUGIN_DIR="${OC_PLUGIN_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
 
 SOURCE="$PLUGIN_DIR/scripts/touchscreen-server.py"
@@ -22,23 +36,13 @@ fi
 # Remove only the legacy Script Runner copy.
 rm -f /usr/data/opencreator/scripts/touchscreen-server.py
 
-PRINTER_IP="$(ip -4 route get 1.1.1.1 2>/dev/null |
-    awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
-
-if [ -z "$PRINTER_IP" ]; then
-    PRINTER_IP="$(ip -4 addr show scope global 2>/dev/null |
-        awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}')"
-fi
+"/usr/data/python-hf/bin/python3" -I "$PLUGIN_DIR/scripts/oc_navi.py" add "Touchscreen Server" 8085 "" "M21,16H3V4H21M21,2H3C1.89,2 1,2.89 1,4V16A2,2 0 0,0 3,18H10V20H8V22H16V20H14V18H21A2,2 0 0,0 23,16V4C23,2.89 22.1,2 21,2Z" 92 ||
+    echo "WARNING: Mainsail menu not changed."
 
 echo
 echo "[Touchscreen Server] Installation completed."
-
-if [ -n "$PRINTER_IP" ]; then
-    echo
-    echo "Connect to the touchscreen server at:"
-    echo "http://${PRINTER_IP}:8085"
-else
-    echo "[Touchscreen Server] Unable to detect printer IP."
-fi
+echo
+echo "Connect to the touchscreen server at:"
+echo "http://opencreatorsoc.local:8085"
 
 exit 0
