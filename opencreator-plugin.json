@@ -2,7 +2,7 @@
 {
   "id": "touchscreen-server",
   "name": "Touchscreen Server",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Provides an HTTP server for remote touchscreen interaction with GrumpyScreen.",
   "startup": [
     {

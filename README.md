@@ -2,22 +2,17 @@
 
 OpenCreator plugin for the FlashForge Creator 5.
 
-The plugin copies `scripts/touchscreen-server.py` to:
-
-`/usr/data/opencreator/scripts/touchscreen-server.py`
-
-The script is launched by **Script Runner**. It is not registered as a separate OpenCreator service.
+The server is a small C program (`src/touchscreen_server.c`, libc only) started as a native OpenCreator service through the loader `scripts/touchscreen-server.sh`.
 
 ## Requirements
 
 - OpenCreator
-- Script Runner installed at `/usr/data/opencreator/plugins/script-runner`
 - Creator 5 framebuffer at `/dev/fb0`
 - Touch input device at `/dev/input/event2`
 
 ## Usage
 
-After installation, restart Script Runner (or reboot the printer). Open:
+After installation the service starts with the plugin manager. Open:
 
 `http://PRINTER_IP:8085/`
 
@@ -25,10 +20,18 @@ The server provides a live framebuffer image and forwards taps/swipes to the tou
 
 ## Install / uninstall
 
-The install hook verifies that Script Runner is installed and copies the Python script into the shared scripts directory.
+The install hook checks the compiled binary, removes the legacy Script Runner copy and adds the Mainsail menu entry.
 
-The uninstall hook stops the server using its PID file and removes only `touchscreen-server.py`. It does not remove Script Runner or other user scripts.
+The uninstall hook removes the legacy Script Runner copy and the Mainsail menu entry.
 
 ## Network access
 
 The HTTP server listens on `0.0.0.0:8085` and has no authentication. Use it only on a trusted network; do not expose this port to the internet.
+
+## Build
+
+```
+make CROSS_COMPILE=/path/to/mips-xburst2-linux-gnu-
+```
+
+Produces `scripts/touchscreen-server`.

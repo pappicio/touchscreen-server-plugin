@@ -18,13 +18,14 @@ fi
 
 PLUGIN_DIR="${OC_PLUGIN_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
 
-SOURCE="$PLUGIN_DIR/scripts/touchscreen-server.py"
+SOURCE="$PLUGIN_DIR/scripts/touchscreen-server"
 LAUNCHER="$PLUGIN_DIR/scripts/touchscreen-server.sh"
 
 echo "[Touchscreen Server] Checking native plugin..."
 
 if [ ! -f "$SOURCE" ]; then
-    echo "[Touchscreen Server] ERROR: touchscreen-server.py not found."
+    echo "[Touchscreen Server] ERROR: compiled server not found: $SOURCE"
+    echo "Build it with 'make' (see README) and copy it into scripts/."
     exit 1
 fi
 
@@ -32,6 +33,8 @@ if [ ! -f "$LAUNCHER" ]; then
     echo "[Touchscreen Server] ERROR: touchscreen-server.sh not found."
     exit 1
 fi
+
+chmod 755 "$SOURCE" "$LAUNCHER"
 
 # Remove only the legacy Script Runner copy.
 rm -f /usr/data/opencreator/scripts/touchscreen-server.py
