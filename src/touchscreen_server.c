@@ -8,6 +8,7 @@
  *   GET /            web page
  *   GET /s.bmp       framebuffer snapshot (streamed, no big buffer in RAM)
  *   GET /tap?x=&y=
+ *   GET /longpress?x=&y=[&ms=1000]
  *   GET /swipe?x1=&y1=&x2=&y2=&ms=
  *
  * Each connection is handled in a short-lived forked child.
@@ -50,15 +51,16 @@
 static volatile sig_atomic_t stop_flag = 0;
 static volatile sig_atomic_t children = 0;
 
+/* right click (or long touch) = long press: a 1 s swipe that does not move */
 static const char PAGE[] =
-    "<body style=\"margin:0;background:#000;overflow:hidden\"><img id=i style=\"cursor:pointer;touch-action:none;position:absolute;top:50%;left:50%;height:min(100vw,166.67vh);transform:translate(-50%,-50%) rotate(90deg)\"><script>\n"
-    "function r(){var n=new Image();n.onload=function(){i.src=n.src;setTimeout(r,300)};n.onerror=function(){setTimeout(r,1000)};n.src=\"/s.bmp?\"+Date.now()}r();\n"
-    "var d=null;\n"
-    "function P(ev){var b=i.getBoundingClientRect();return [Math.max(0,Math.min(799,Math.round(799*(ev.clientX-b.left)/b.width))),Math.max(0,Math.min(479,Math.round(479*(ev.clientY-b.top)/b.height)))]}\n"
-    "i.onpointerdown=function(ev){d=[P(ev),Date.now(),ev.clientX,ev.clientY];i.setPointerCapture(ev.pointerId);ev.preventDefault()};\n"
-    "i.onpointerup=function(ev){if(!d)return;var a=d[0],e=P(ev),ms=Math.min(1000,Math.max(120,Date.now()-d[1])),mv=Math.hypot(ev.clientX-d[2],ev.clientY-d[3]);d=null;\n"
-    "fetch(mv<10?\"/tap?x=\"+a[0]+\"&y=\"+a[1]:\"/swipe?x1=\"+a[0]+\"&y1=\"+a[1]+\"&x2=\"+e[0]+\"&y2=\"+e[1]+\"&ms=\"+ms)};\n"
-    "i.onpointercancel=function(){d=null};\n"
+    "<body style=\"margin:0;background:#000;overflow:hidden\"><img id=i style=\"cursor:pointer;touch-action:none;position:absolute;top:50%;left:50%;height:min(100vw,166.67vh);transform:translate(-50%,-50%) rotate(90deg)\"><script>"
+    "function r(){var n=new Image();n.onload=function(){i.src=n.src;setTimeout(r,300)};n.onerror=function(){setTimeout(r,999)};n.src=\"/s.bmp?\"+Date.now()}r();"
+    "d=0,M=Math,C=(v,m)=>M.max(0,M.min(m,M.round(m*v))),S=(a,e,t)=>fetch(`/swipe?x1=${a[0]}&y1=${a[1]}&x2=${e[0]}&y2=${e[1]}&ms=${t}`);"
+    "function P(v){b=i.getBoundingClientRect();return [C((v.clientX-b.left)/b.width,799),C((v.clientY-b.top)/b.height,479)]}"
+    "i.onpointerdown=v=>{v.preventDefault();if(v.button)return;d=[P(v),Date.now(),v.clientX,v.clientY];i.setPointerCapture(v.pointerId)};"
+    "i.onpointerup=v=>{if(!d)return;var [a,t,x,y]=d;d=0;M.hypot(v.clientX-x,v.clientY-y)<10?fetch(`/tap?x=${a[0]}&y=${a[1]}`):S(a,P(v),M.min(1e3,M.max(120,Date.now()-t)))};"
+    "i.onpointercancel=()=>d=0;"
+    "i.oncontextmenu=v=>{v.preventDefault();d=0;var a=P(v);fetch(`/longpress?x=${a[0]}&y=${a[1]}`)};"
     "</script>"
     ;
 
@@ -250,8 +252,8 @@ static int touch(const long (*pts)[2], int n, long ms)
         usleep((useconds_t)(ms * 1000 / (n - 1)));
         pos(fd, pts[i][0], pts[i][1]);
     }
-    if (n == 1)
-        usleep(80000);
+    if (n == 1) /* tap or long press: finger down and still for ms */
+        usleep((useconds_t)(ms * 1000));
     ev(fd, 1, 330, 0);
     ev(fd, 0, 2, 0);
     ev(fd, 0, 0, 0);
@@ -324,6 +326,20 @@ static void handle(int c)
         pt[0][0] = x;
         pt[0][1] = y;
         if (touch((const long (*)[2])pt, 1, 80) != 0)
+            respond(c, 500, "Error", "text/plain", "touch", 5);
+        else
+            respond(c, 200, "OK", "text/plain", "ok", 2);
+    } else if (strcmp(path, "/longpress") == 0) {
+        long x, y, ms = 1000, pt[1][2];
+        if (qint(q, "x", &x) || qint(q, "y", &y)) {
+            respond(c, 400, "Bad Request", "text/plain", "bad", 3);
+            return;
+        }
+        if (qint(q, "ms", &ms) || ms < 200 || ms > 5000)
+            ms = 1000;
+        pt[0][0] = x;
+        pt[0][1] = y;
+        if (touch((const long (*)[2])pt, 1, ms) != 0)
             respond(c, 500, "Error", "text/plain", "touch", 5);
         else
             respond(c, 200, "OK", "text/plain", "ok", 2);

@@ -16,7 +16,7 @@ After installation the service starts with the plugin manager. Open:
 
 `http://PRINTER_IP:8085/`
 
-The server provides a live framebuffer image and forwards taps/swipes to the touchscreen input device.
+The server provides a live framebuffer image and forwards taps, long presses (right click, `/longpress?x=&y=&ms=`) and swipes to the touchscreen input device.
 
 ## Install / uninstall
 
