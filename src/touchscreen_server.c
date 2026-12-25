@@ -2,10 +2,11 @@
  * OpenCreator Touchscreen Server (Creator 5).
  *
  * C port of scripts/touchscreen-server.py: same HTTP interface on port 8085
- * (live framebuffer as BMP + tap/swipe injected into the touch device),
- * no resident Python interpreter.  libc only.
+ * (live framebuffer + tap/swipe injected into the touch device),
+ * no resident Python interpreter.  libc and zlib only.
  *
- *   GET /            web page
+ *   GET /            web page (page.html)
+ *   GET /ws          VNC (RFB 3.8) over a WebSocket, for the page (rfb.c)
  *   GET /s.bmp       framebuffer snapshot (streamed, no big buffer in RAM)
  *   GET /tap?x=&y=
  *   GET /longpress?x=&y=[&ms=1000]
@@ -19,18 +20,23 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "rfb.h"
 
 #ifndef PID_FILE
 #define PID_FILE "/tmp/oc-touchscreen-server.pid"
@@ -47,22 +53,19 @@
 
 #define FBIOGET_VSCREENINFO_ 0x4600
 #define MAX_CHILDREN 16
+#define MAX_LIVE 4 /* browsers on the live page: each may use its share of the CPU */
 
 static volatile sig_atomic_t stop_flag = 0;
-static volatile sig_atomic_t children = 0;
+static volatile pid_t child[MAX_CHILDREN];
+static volatile char *live; /* shared: live[i] is set by child i when it serves the live page */
+static int slot;            /* which child this is */
 
-/* right click (or long touch) = long press: a 1 s swipe that does not move */
-static const char PAGE[] =
-    "<body style=\"margin:0;background:#000;overflow:hidden\"><img id=i style=\"cursor:pointer;touch-action:none;position:absolute;top:50%;left:50%;height:min(100vw,166.67vh);transform:translate(-50%,-50%) rotate(90deg)\"><script>"
-    "function r(){var n=new Image();n.onload=function(){i.src=n.src;setTimeout(r,300)};n.onerror=function(){setTimeout(r,999)};n.src=\"/s.bmp?\"+Date.now()}r();"
-    "d=0,M=Math,C=(v,m)=>M.max(0,M.min(m,M.round(m*v))),S=(a,e,t)=>fetch(`/swipe?x1=${a[0]}&y1=${a[1]}&x2=${e[0]}&y2=${e[1]}&ms=${t}`);"
-    "function P(v){b=i.getBoundingClientRect();return [C((v.clientX-b.left)/b.width,799),C((v.clientY-b.top)/b.height,479)]}"
-    "i.onpointerdown=v=>{v.preventDefault();if(v.button)return;d=[P(v),Date.now(),v.clientX,v.clientY];i.setPointerCapture(v.pointerId)};"
-    "i.onpointerup=v=>{if(!d)return;var [a,t,x,y]=d;d=0;M.hypot(v.clientX-x,v.clientY-y)<10?fetch(`/tap?x=${a[0]}&y=${a[1]}`):S(a,P(v),M.min(1e3,M.max(120,Date.now()-t)))};"
-    "i.onpointercancel=()=>d=0;"
-    "i.oncontextmenu=v=>{v.preventDefault();d=0;var a=P(v);fetch(`/longpress?x=${a[0]}&y=${a[1]}`)};"
-    "</script>"
-    ;
+/* page.html, put in the program as it is */
+__asm__(".pushsection .rodata\n"
+        ".globl page_start\npage_start:\n.incbin \"src/page.html\"\n"
+        ".globl page_end\npage_end:\n.byte 0\n"
+        ".popsection\n");
+extern const char page_start[], page_end[];
 
 /* ---------------- helpers ---------------- */
 
@@ -285,7 +288,7 @@ static int do_swipe(long x1, long y1, long x2, long y2, long ms)
 
 static void handle(int c)
 {
-    char req[4096], *path, *q, *sp;
+    char req[4096], full[4096], *path, *q, *sp;
     size_t len = 0;
     struct timeval tv = {5, 0};
 
@@ -307,6 +310,7 @@ static void handle(int c)
         respond(c, 501, "Not Implemented", "text/plain", "unsupported", 11);
         return;
     }
+    memcpy(full, req, len + 1);
     path = req + 4;
     sp = strpbrk(path, " \r\n");
     if (sp)
@@ -361,8 +365,22 @@ static void handle(int c)
     } else if (strcmp(path, "/s.bmp") == 0) {
         if (snap(c) != 0)
             respond(c, 500, "Error", "text/plain", "fb", 2);
+    } else if (strcmp(path, "/ws") == 0) {
+        int i, n = 0;
+        if (!rfb_same_origin(full)) {
+            respond(c, 403, "Forbidden", "text/plain", "origin", 6);
+            return;
+        }
+        live[slot] = 1;
+        for (i = 0; i < MAX_CHILDREN; i++)
+            n += live[i];
+        if (n > MAX_LIVE) {
+            respond(c, 503, "Busy", "text/plain", "too many", 8);
+            return;
+        }
+        rfb_serve(c, full, FB_DEV, TOUCH_DEV, &stop_flag);
     } else {
-        respond(c, 200, "OK", "text/html", PAGE, sizeof(PAGE) - 1);
+        respond(c, 200, "OK", "text/html; charset=utf-8", page_start, (size_t)(page_end - page_start));
     }
 }
 
@@ -378,9 +396,14 @@ static void on_chld(int sig)
 {
     int saved = errno;
     (void)sig;
-    while (waitpid(-1, NULL, WNOHANG) > 0)
-        if (children > 0)
-            children--;
+    pid_t pid;
+    int i;
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+        for (i = 0; i < MAX_CHILDREN; i++)
+            if (child[i] == pid) {
+                child[i] = 0;
+                live[i] = 0;
+            }
     errno = saved;
 }
 
@@ -403,9 +426,15 @@ int main(void)
 {
     struct sigaction sa;
     struct sockaddr_in addr;
-    sigset_t chld;
-    int srv, one = 1;
+    sigset_t ours, before;
+    int srv, i, one = 1;
     FILE *f;
+
+    live = mmap(NULL, MAX_CHILDREN, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (live == MAP_FAILED) {
+        perror("mmap");
+        return 1;
+    }
 
     f = fopen(PID_FILE, "w");
     if (f) {
@@ -415,17 +444,21 @@ int main(void)
 
     memset(&sa, 0, sizeof(sa));
     sigemptyset(&sa.sa_mask);
-    sa.sa_handler = on_stop; /* no SA_RESTART: accept() returns on signal */
+    sa.sa_handler = on_stop;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sa.sa_handler = on_chld;
     sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
     sigaction(SIGCHLD, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    sigemptyset(&chld);
-    sigaddset(&chld, SIGCHLD);
+    /* signals only come in while ppoll() waits, so none is missed */
+    sigemptyset(&ours);
+    sigaddset(&ours, SIGCHLD);
+    sigaddset(&ours, SIGTERM);
+    sigaddset(&ours, SIGINT);
+    sigprocmask(SIG_BLOCK, &ours, &before);
 
-    srv = socket(AF_INET, SOCK_STREAM, 0);
+    srv = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (srv < 0) {
         perror("socket");
         cleanup_pid();
@@ -443,34 +476,42 @@ int main(void)
     }
 
     while (!stop_flag) {
-        int c = accept(srv, NULL, NULL);
+        struct pollfd wait = {.fd = srv, .events = POLLIN};
+        int c;
         pid_t pid;
 
-        if (c < 0)
-            continue; /* EINTR / transient: loop re-checks stop_flag */
+        if (ppoll(&wait, 1, NULL, &before) <= 0)
+            continue; /* a signal: look at stop_flag */
+        c = accept(srv, NULL, NULL);
 
-        if (children >= MAX_CHILDREN) {
+        if (c < 0)
+            continue;
+
+        for (slot = 0; slot < MAX_CHILDREN && child[slot]; slot++)
+            ;
+        if (slot == MAX_CHILDREN) {
             close(c);
             continue;
         }
-        sigprocmask(SIG_BLOCK, &chld, NULL);
-        children++;
         pid = fork();
         if (pid == 0) {
-            sigprocmask(SIG_UNBLOCK, &chld, NULL);
+            prctl(PR_SET_PDEATHSIG, SIGTERM); /* do not outlive the server */
             close(srv);
             signal(SIGCHLD, SIG_DFL);
+            sigprocmask(SIG_SETMASK, &before, NULL);
             handle(c);
             close(c);
             _exit(0);
         }
-        if (pid < 0)
-            children--;
-        sigprocmask(SIG_UNBLOCK, &chld, NULL);
+        if (pid > 0)
+            child[slot] = pid;
         close(c);
     }
 
     close(srv);
+    for (i = 0; i < MAX_CHILDREN; i++) /* they lift their finger and go */
+        if (child[i])
+            kill(child[i], SIGTERM);
     cleanup_pid();
     return 0;
 }

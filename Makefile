@@ -17,12 +17,14 @@ LDFLAGS += -static
 endif
 
 TARGET  := scripts/touchscreen-server
-SRC     := src/touchscreen_server.c
+SRC     := src/touchscreen_server.c src/rfb.c
+ZLIB    := $(wildcard third_party/zlib/*.c)
+DEPS    := src/rfb.h src/page.html $(wildcard third_party/zlib/*.h) Makefile
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
+$(TARGET): $(SRC) $(ZLIB) $(DEPS)
+	$(CC) $(CFLAGS) -Ithird_party/zlib $(LDFLAGS) -o $@ $(SRC) $(ZLIB)
 	$(STRIP) $@
 	@ls -l $@
 

@@ -2,7 +2,7 @@
 
 OpenCreator plugin for the FlashForge Creator 5.
 
-The server is a small C program (`src/touchscreen_server.c`, libc only) started as a native OpenCreator service through the loader `scripts/touchscreen-server.sh`.
+The server is a small C program (`src/`, libc and the bundled zlib) started as a native OpenCreator service through the loader `scripts/touchscreen-server.sh`.
 
 ## Requirements
 
@@ -16,7 +16,21 @@ After installation the service starts with the plugin manager. Open:
 
 `http://PRINTER_IP:8085/`
 
-The server provides a live framebuffer image and forwards taps, long presses (right click, `/longpress?x=&y=&ms=`) and swipes to the touchscreen input device.
+The page shows the screen live and the finger follows the pointer: tap, drag, hold (or right click) for a long press. Only the 64x64 tiles of the screen that changed are sent, compressed; nothing is read while no page is open or the page is hidden. Up to 4 browsers at once.
+
+The live view is standard VNC (RFB 3.8, no password) over a WebSocket at `ws://PRINTER_IP:8085/ws`, so other WebSocket VNC viewers can use it too. They must not come from another web site: a page of a different origin is refused.
+
+For scripts, as before: `/s.bmp`, `/tap?x=&y=`, `/longpress?x=&y=&ms=`, `/swipe?x1=&y1=&x2=&y2=&ms=`.
+
+## Where it comes from
+
+`src/rfb.c` and `src/page.html` were written from public specifications and contain no code of any VNC program:
+
+- [RFC 6143, The Remote Framebuffer Protocol](https://www.rfc-editor.org/rfc/rfc6143) (T. Richardson, J. Levine, RealVNC Ltd): the protocol of VNC and its ZRLE encoding
+- [RFC 6455, The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455)
+- [zlib](https://zlib.net) 1.3.2 by Jean-loup Gailly and Mark Adler, in `third_party/zlib` with its license
+
+VNC is a trademark of RealVNC Ltd. This project is not affiliated with it.
 
 ## Install / uninstall
 

@@ -1,0 +1,177 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Touchscreen</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+body { display: grid; place-items: center; }
+#screen { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: pointer; }
+#note { position: fixed; bottom: 16px; padding: 8px 14px; border-radius: 8px; background: #333; color: #eee; font: 15px system-ui, sans-serif; }
+</style>
+<canvas id="screen" width="800" height="480"></canvas>
+<div id="note">Connecting...</div>
+<script>
+'use strict';
+// A small VNC viewer, written from RFC 6143 (RFB 3.8, ZRLE encoding).
+const canvas = document.getElementById('screen'), note = document.getElementById('note');
+const ctx = canvas.getContext('2d');
+
+// Bytes that arrive in pieces, read as one stream.
+class Bytes {
+  constructor(more) { this.more = more; this.buf = new Uint8Array(0); this.at = 0; }
+  get left() { return this.buf.length - this.at; }
+  add(piece) {
+    const all = new Uint8Array(this.left + piece.length);
+    all.set(this.buf.subarray(this.at)); all.set(piece, this.left);
+    this.buf = all; this.at = 0;
+  }
+  async need(n) { while (this.left < n) this.add(await this.more()); }
+  async take(n) { if (this.left < n) await this.need(n); this.at += n; return this.buf.subarray(this.at - n, this.at); }
+  async num(n) { let v = 0; for (const b of await this.take(n)) v = v * 256 + b; return v; }
+}
+
+function fit() {
+  const k = Math.min(innerWidth / canvas.width, innerHeight / canvas.height);
+  canvas.style.width = canvas.width * k + 'px'; canvas.style.height = canvas.height * k + 'px';
+}
+addEventListener('resize', fit); fit();
+
+let say = () => {}, shown = () => {};
+const visible = () => document.hidden ? new Promise(done => { shown = done; }) : null;
+document.addEventListener('visibilitychange', () => { if (!document.hidden) shown(); });
+
+async function runLength(z) {
+  let n = 1, b;
+  do { if (!z.left) await z.need(1); b = z.buf[z.at++]; n += b; } while (b === 255);
+  return n;
+}
+
+// One ZRLE tile into image, w pixels wide and h high from (x0, y0).
+async function tile(z, image, x0, y0, w, h) {
+  const px = image.data32, line = image.width, kind = await z.num(1), total = w * h;
+  const colour = async () => { const c = await z.take(3); return 0xff000000 | c[2] << 16 | c[1] << 8 | c[0]; };
+  let i = 0;
+  const put = c => { px[(y0 + (i / w | 0)) * line + x0 + i % w] = c; i++; };
+  if (kind === 0) {
+    const c = await z.take(3 * total);
+    for (let k = 0; k < c.length; k += 3) put(0xff000000 | c[k + 2] << 16 | c[k + 1] << 8 | c[k]);
+  } else if (kind === 1) {
+    const c = await colour();
+    while (i < total) put(c);
+  } else if (kind <= 16) {
+    const pal = [], bits = kind === 2 ? 1 : kind <= 4 ? 2 : 4, row = Math.ceil(w * bits / 8);
+    for (let k = 0; k < kind; k++) pal.push(await colour());
+    const d = await z.take(row * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++)
+      put(pal[d[y * row + (x * bits >> 3)] >> 8 - bits - (x * bits & 7) & (1 << bits) - 1]);
+  } else if (kind === 128) {
+    while (i < total) { const c = await colour(); for (let n = await runLength(z); n--;) put(c); }
+  } else if (kind >= 130) {
+    const pal = [];
+    for (let k = 128; k < kind; k++) pal.push(await colour());
+    while (i < total) {
+      if (!z.left) await z.need(1);
+      const b = z.buf[z.at++], c = pal[b & 127];
+      if (b < 128) put(c); else for (let n = await runLength(z); n--;) put(c);
+    }
+  } else throw Error('ZRLE tile ' + kind);
+}
+
+async function session(ws) {
+  const waiting = [];
+  let wake = null, closed = false;
+  ws.onmessage = e => { waiting.push(new Uint8Array(e.data)); if (wake) wake(); };
+  ws.onclose = () => { closed = true; if (wake) wake(); };
+  const net = new Bytes(async () => {
+    while (!waiting.length) { if (closed) throw Error('closed'); await new Promise(done => { wake = done; }); }
+    return waiting.shift();
+  });
+  const send = (...b) => { if (ws.readyState === 1) ws.send(new Uint8Array(b)); };
+  const hi = v => v >> 8 & 255, lo = v => v & 255;
+
+  // handshake: version, no password, shared
+  ws.send(await net.take(12));
+  const kinds = await net.take(await net.num(1));
+  if (!kinds.includes(1)) throw Error('security');
+  send(1);
+  if (await net.num(4)) throw Error('refused');
+  send(1);
+  const w = await net.num(2), h = await net.num(2);
+  await net.take(16);
+  await net.take(await net.num(4));
+  send(0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0);  // R, G, B, as a canvas has them
+  send(2, 0, 0, 1, 0, 0, 0, 16);                                             // ZRLE
+  canvas.width = w; canvas.height = h; fit();
+  say = (down, x, y) => send(5, down, hi(x), lo(x), hi(y), lo(y));
+  note.hidden = true;
+
+  const unzip = new DecompressionStream('deflate'), zin = unzip.writable.getWriter(), zout = unzip.readable.getReader();
+  const z = new Bytes(async () => (await zout.read()).value);
+  const ask = only => send(3, only, 0, 0, 0, 0, hi(w), lo(w), hi(h), lo(h));
+  ask(0);
+  for (;;) {
+    if (await net.num(1)) throw Error('message');
+    await net.take(1);
+    const drawn = [];
+    for (let left = await net.num(2); left--;) {
+      const x = await net.num(2), y = await net.num(2), rw = await net.num(2), rh = await net.num(2);
+      if (await net.num(4) !== 16) throw Error('encoding');
+      zin.write((await net.take(await net.num(4))).slice()).catch(() => {});
+      const image = ctx.createImageData(rw, rh);
+      image.data32 = new Uint32Array(image.data.buffer);
+      for (let ty = 0; ty < rh; ty += 64) for (let tx = 0; tx < rw; tx += 64)
+        await tile(z, image, tx, ty, Math.min(64, rw - tx), Math.min(64, rh - ty));
+      drawn.push([image, x, y]);
+    }
+    for (const d of drawn) ctx.putImageData(...d);
+    await visible();  // a hidden page asks for nothing, so the printer rests
+    ask(1);
+  }
+}
+
+(async () => {
+  for (let pause = 500; ; pause = Math.min(pause * 2, 10000)) {
+    const ws = new WebSocket(location.href.replace(/^http/, 'ws').replace(/[?#].*/, '').replace(/[^/]*$/, 'ws'));
+    ws.binaryType = 'arraybuffer';
+    const start = Date.now();
+    try { await session(ws); } catch (e) { if (e.message !== 'closed') console.error(e); }
+    ws.close();
+    say = () => {};
+    note.hidden = false; note.textContent = 'Not connected, trying again...';
+    if (Date.now() - start > 5000) pause = 500;
+    await new Promise(done => setTimeout(done, pause));
+  }
+})();
+
+// The pointer is the finger. Held still it is repeated, or the printer would
+// lift it. The right button holds for one second: a long press.
+let finger = null, spot = [0, 0], again, release, last = 0;
+const aim = e => {
+  const r = canvas.getBoundingClientRect(), into = (v, max) => Math.max(0, Math.min(max, Math.round(v * max)));
+  spot = [into((e.clientX - r.left) / r.width, canvas.width - 1), into((e.clientY - r.top) / r.height, canvas.height - 1)];
+};
+const press = () => { last = Date.now(); say(1, ...spot); };
+const lift = () => {
+  if (finger === null) return;
+  clearInterval(again); clearTimeout(release);
+  press(); say(0, ...spot);
+  finger = null; release = 0;
+};
+canvas.addEventListener('pointerdown', e => {
+  if (finger !== null || e.button === 1) return;
+  e.preventDefault();
+  finger = e.pointerId; canvas.setPointerCapture(finger);
+  aim(e); press();
+  again = setInterval(press, 1000);
+  if (e.button === 2) release = setTimeout(lift, 1000);
+});
+canvas.addEventListener('pointermove', e => {
+  if (e.pointerId !== finger || release) return;
+  aim(e);
+  if (Date.now() - last > 30) press();
+});
+for (const kind of ['pointerup', 'pointercancel'])
+  canvas.addEventListener(kind, e => { if (e.pointerId === finger && !release) lift(); });
+addEventListener('blur', lift);
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+</script>

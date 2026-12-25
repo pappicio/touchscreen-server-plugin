@@ -2,8 +2,8 @@
 {
   "id": "touchscreen-server",
   "name": "Touchscreen Server",
-  "version": "1.5.0",
-  "description": "Provides an HTTP server for remote touchscreen interaction with GrumpyScreen.",
+  "version": "1.7.0",
+  "description": "See and use the printer's touchscreen from a browser: only what changes is sent, compressed.",
   "startup": [
     {
       "name": "touchscreen-server",
