@@ -16,7 +16,7 @@ After installation the service starts with the plugin manager. Open:
 
 `http://PRINTER_IP:8085/`
 
-The page shows the screen live and the finger follows the pointer: tap, drag, hold (or right click) for a long press. Only the 64x64 tiles of the screen that changed are sent, compressed; nothing is read while no page is open or the page is hidden. Up to 4 browsers at once.
+The page shows the screen live and the finger follows the pointer: tap, drag, hold (or right click) for a long press. Only the 64x64 tiles of the screen that changed are sent, compressed; nothing is read while no page is open or the page is hidden. Up to 4 browsers at once. When the screen sleeps (its light is off) the page says so: as on the printer, the first touch only wakes it.
 
 The live view is standard VNC (RFB 3.8, no password) over a WebSocket at `ws://PRINTER_IP:8085/ws`, so other WebSocket VNC viewers can use it too. They must not come from another web site: a page of a different origin is refused.
 

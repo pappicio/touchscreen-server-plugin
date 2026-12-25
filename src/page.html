@@ -6,7 +6,8 @@
 html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 body { display: grid; place-items: center; }
 #screen { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: pointer; }
-#note { position: fixed; bottom: 16px; padding: 8px 14px; border-radius: 8px; background: #333; color: #eee; font: 15px system-ui, sans-serif; }
+canvas.asleep { filter: brightness(.35); }
+#note { pointer-events: none; position: fixed; bottom: 16px; padding: 8px 14px; border-radius: 8px; background: #333; color: #eee; font: 15px system-ui, sans-serif; }
 </style>
 <canvas id="screen" width="800" height="480"></canvas>
 <div id="note">Connecting...</div>
@@ -35,6 +36,14 @@ function fit() {
   canvas.style.width = canvas.width * k + 'px'; canvas.style.height = canvas.height * k + 'px';
 }
 addEventListener('resize', fit); fit();
+
+// Asleep it stands still with its light off, and the first touch only wakes it.
+const it = navigator.language.startsWith('it');
+function sleeps(yes) {
+  canvas.classList.toggle('asleep', yes);
+  note.hidden = !yes;
+  if (yes) note.textContent = it ? 'Schermo a riposo: tocca per svegliarlo' : 'The screen is asleep: tap to wake it';
+}
 
 let say = () => {}, shown = () => {};
 const visible = () => document.hidden ? new Promise(done => { shown = done; }) : null;
@@ -100,7 +109,7 @@ async function session(ws) {
   await net.take(16);
   await net.take(await net.num(4));
   send(0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0);  // R, G, B, as a canvas has them
-  send(2, 0, 0, 1, 0, 0, 0, 16);                                             // ZRLE
+  send(2, 0, 0, 2, 0, 0, 0, 16, 0x4f, 0x43, 0x53, 0x31);                     // ZRLE, and ours: tell when the screen sleeps
   canvas.width = w; canvas.height = h; fit();
   say = (down, x, y) => send(5, down, hi(x), lo(x), hi(y), lo(y));
   note.hidden = true;
@@ -110,7 +119,13 @@ async function session(ws) {
   const ask = only => send(3, only, 0, 0, 0, 0, hi(w), lo(w), hi(h), lo(h));
   ask(0);
   for (;;) {
-    if (await net.num(1)) throw Error('message');
+    const kind = await net.num(1);
+    if (kind === 3) {
+      await net.take(3);
+      sleeps(String.fromCharCode(...await net.take(await net.num(4))) === 'asleep');
+      continue;
+    }
+    if (kind) throw Error('message');
     await net.take(1);
     const drawn = [];
     for (let left = await net.num(2); left--;) {
@@ -137,6 +152,7 @@ async function session(ws) {
     try { await session(ws); } catch (e) { if (e.message !== 'closed') console.error(e); }
     ws.close();
     say = () => {};
+    sleeps(false);
     note.hidden = false; note.textContent = 'Not connected, trying again...';
     if (Date.now() - start > 5000) pause = 500;
     await new Promise(done => setTimeout(done, pause));

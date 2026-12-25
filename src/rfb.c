@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include "rfb.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -35,11 +36,19 @@
 #define TILE 64            /* ZRLE's own tile size (RFC 6143, 7.7.6) */
 #define LOOK_MS 100        /* at least between two looks at the screen */
 #define IDLE_PARTS 4       /* rest four times as long as the work took: 20% of a core */
+#define HOLD_MS 100        /* a tap lasts at least this long, */
+#define APART_MS 60        /* with this much before the next: the screens look every 30 ms */
+#define TOUCHES 64         /* that can wait for that */
+#define LIGHT_MS 500       /* between two looks at the backlight */
 #define FINGER_MS 4000     /* a finger nobody confirms is lifted */
 #define PING_MS 20000
 #define GONE_MS 60000      /* not a word for this long */
 #define ENC_RAW 0
+#ifndef LIGHT_DIR
+#define LIGHT_DIR "/sys/class/backlight"
+#endif
 #define ENC_ZRLE 16
+#define ENC_LIGHT 0x4F435331 /* ours: "asleep" and "awake" as ServerCutText */
 
 enum stage { VERSION, SECURITY, INIT, RUNNING };
 
@@ -70,8 +79,16 @@ struct viewer {
     struct buf out, tile;
     z_stream z;
 
-    int touch, down;
+    int touch;
+    int down;         /* as the viewer says */
     int64_t touched;
+    int pressed;      /* as the screen was told */
+    int64_t changed;  /* when that was */
+    struct { int down, x, y; } queue[TOUCHES];
+    int queued;
+
+    int tell_light, light; /* light: 1 on, 0 off, -1 not told yet */
+    int64_t light_looked;
 };
 
 static int64_t ms_now(clockid_t clock)
@@ -260,25 +277,130 @@ static int touch_send(struct viewer *v, const int (*list)[3], int n)
     return write(v->touch, e, (size_t)size) == size ? 0 : -1;
 }
 
+/* What waits, as soon as the screen can have seen what was before: a tap whose
+ * down and up come together (a slow network) would not be seen at all. */
+static int touch_pump(struct viewer *v)
+{
+    while (v->queued) {
+        int down = v->queue[0].down, x = v->queue[0].x, y = v->queue[0].y;
+        int64_t now = ms_now(CLOCK_MONOTONIC);
+        if (down != v->pressed) {
+            if (now - v->changed < (v->pressed ? HOLD_MS : APART_MS))
+                return 0;
+            v->changed = now;
+        }
+        if (down) {
+            int px = y < v->pw ? y : v->pw - 1, py = x < v->ph ? v->ph - 1 - x : 0, was = v->pressed;
+            /* the events are the ones of /tap and /swipe */
+            const int list[][3] = {{1, 330, 1}, {3, 53, px}, {3, 54, py}, {3, 48, 20}, {3, 50, 20}, {3, 57, 0}, {0, 2, 0}, {0, 0, 0}};
+            if (touch_send(v, list + was, 8 - was))
+                return -1;
+        } else if (v->pressed) {
+            static const int list[][3] = {{1, 330, 0}, {0, 2, 0}, {0, 0, 0}};
+            if (touch_send(v, list, 3))
+                return -1;
+        }
+        v->pressed = down;
+        memmove(v->queue, v->queue + 1, (size_t)--v->queued * sizeof(v->queue[0]));
+    }
+    return 0;
+}
+
+/* How long until touch_pump has something to do. */
+static int64_t touch_wait(const struct viewer *v)
+{
+    if (!v->queued)
+        return 1000;
+    return v->changed + (v->pressed ? HOLD_MS : APART_MS) - ms_now(CLOCK_MONOTONIC);
+}
+
+static int touch_put(struct viewer *v, int down, int x, int y)
+{
+    int n = v->queued;
+
+    if (down && n > 1 && v->queue[n - 1].down && v->queue[n - 2].down)
+        n--; /* a move on top of a move: only the last place counts */
+    if (n >= TOUCHES - down) /* the last place is for lifting */
+        return 0;
+    v->queue[n].down = down;
+    v->queue[n].x = x;
+    v->queue[n].y = y;
+    v->queued = n + 1;
+    return touch_pump(v);
+}
+
 static int touch_up(struct viewer *v)
 {
-    static const int list[][3] = {{1, 330, 0}, {0, 2, 0}, {0, 0, 0}};
-
     if (!v->down)
         return 0;
     v->down = 0;
-    return touch_send(v, list, 3);
+    return touch_put(v, 0, 0, 0);
 }
 
-/* At a place of the view. The events are the ones of /tap and /swipe. */
+/* At a place of the view. */
 static int touch_down(struct viewer *v, int x, int y)
 {
-    int px = y < v->pw ? y : v->pw - 1, py = x < v->ph ? v->ph - 1 - x : 0, was = v->down;
-    const int list[][3] = {{1, 330, 1}, {3, 53, px}, {3, 54, py}, {3, 48, 20}, {3, 50, 20}, {3, 57, 0}, {0, 2, 0}, {0, 0, 0}};
-
     v->down = 1;
     v->touched = ms_now(CLOCK_MONOTONIC);
-    return touch_send(v, list + was, 8 - was);
+    return touch_put(v, 1, x, y);
+}
+
+/* The viewer goes: what waits is done, and the finger lifted. */
+static void touch_end(struct viewer *v)
+{
+    touch_up(v);
+    while (v->queued) {
+        int64_t ms = touch_wait(v);
+        if (ms > 0)
+            usleep((useconds_t)ms * 1000);
+        if (touch_pump(v))
+            return;
+    }
+}
+
+/* ---------------- backlight ---------------- */
+
+/* 0 when it is off: the screen sleeps, and the next touch only wakes it. */
+static int backlight(void)
+{
+    static char path[300];
+    char text[16];
+    int on = 1;
+    FILE *f;
+
+    if (!*path) {
+        DIR *d = opendir(LIGHT_DIR);
+        struct dirent *e;
+        while (d && (e = readdir(d)))
+            if (*e->d_name != '.')
+                snprintf(path, sizeof(path), LIGHT_DIR "/%.200s/brightness", e->d_name);
+        if (d)
+            closedir(d);
+    }
+    if (*path && (f = fopen(path, "r"))) {
+        if (fgets(text, sizeof(text), f))
+            on = atoi(text) != 0;
+        fclose(f);
+    }
+    return on;
+}
+
+/* Tells the viewer when that changes. */
+static int light(struct viewer *v)
+{
+    unsigned char m[8 + 6] = {3};
+    int64_t now = ms_now(CLOCK_MONOTONIC);
+    int on;
+
+    if (!v->tell_light || now - v->light_looked < LIGHT_MS)
+        return 0;
+    v->light_looked = now;
+    if ((on = backlight()) == v->light)
+        return 0;
+    v->light = on;
+    m[7] = on ? 5 : 6;
+    memcpy(m + 8, on ? "awake" : "asleep", m[7]);
+    return ws_send(v, 2, m, (size_t)8 + m[7]);
 }
 
 /* ---------------- what the viewer says (RFC 6143, 7.1 to 7.5) ---------------- */
@@ -357,9 +479,13 @@ static int one_message(struct viewer *v, const unsigned char *m, size_t len)
         if (len < 4 || len < (n = 4 + 4 * (size_t)(m[2] << 8 | m[3])))
             return len >= 4 && (m[2] << 8 | m[3]) > 1000 ? -1 : 0;
         v->zrle = 0;
-        for (i = 4; i < n; i += 4)
-            if (!m[i] && !m[i + 1] && !m[i + 2] && m[i + 3] == ENC_ZRLE)
-                v->zrle = 1;
+        v->tell_light = 0;
+        for (i = 4; i < n; i += 4) {
+            uint32_t e = (uint32_t)m[i] << 24 | (uint32_t)m[i + 1] << 16 | (uint32_t)m[i + 2] << 8 | m[i + 3];
+            v->zrle |= e == ENC_ZRLE;
+            v->tell_light |= e == ENC_LIGHT;
+        }
+        v->light = -1;
         return (int)n;
     case 3: /* FramebufferUpdateRequest */
         if (len < 10)
@@ -752,12 +878,15 @@ static void serve(struct viewer *v)
     if (ws_send(v, 2, "RFB 003.008\n", 12))
         return;
     for (;;) {
-        int64_t cpu;
+        int64_t cpu, wait;
         int ready, rects;
 
         now = ms_now(CLOCK_MONOTONIC);
         ready = v->stage == RUNNING && v->wants;
-        if (hear(v, !ready ? 1000 : next - now))
+        wait = ready ? next - now : v->tell_light ? LIGHT_MS : 1000;
+        if (touch_wait(v) < wait)
+            wait = touch_wait(v);
+        if (hear(v, wait) || touch_pump(v) || light(v))
             return;
         now = ms_now(CLOCK_MONOTONIC);
         if (now - v->heard > GONE_MS || (v->down && now - v->touched > FINGER_MS && touch_up(v)))
@@ -824,6 +953,6 @@ void rfb_serve(int sock, const char *req, const char *fb_dev, const char *touch_
     }
     if (!send_all(&v, (unsigned char *)answer, (size_t)n))
         serve(&v);
-    touch_up(&v);
+    touch_end(&v);
     /* the process ends here: the kernel takes everything back */
 }
