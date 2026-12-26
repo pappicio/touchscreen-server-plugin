@@ -2,6 +2,9 @@
 
 OpenCreator plugin for the FlashForge Creator 5.
 
+> **Disclaimer:** use this plugin at your own risk. The author takes no responsibility for any damage to the printer,
+> to prints, to property or to people caused by using it.
+
 The server is a small C program (`src/`, libc and the bundled zlib) started as a native OpenCreator service through the loader `scripts/touchscreen-server.sh`.
 
 ## Requirements
