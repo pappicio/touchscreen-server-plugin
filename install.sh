@@ -37,7 +37,7 @@ if [ ! -f "$LAUNCHER" ]; then
     exit 1
 fi
 
-chmod 755 "$SOURCE" "$LAUNCHER"
+chmod 755 "$LAUNCHER"
 
 # Remove only the legacy Script Runner copy.
 rm -f /usr/data/opencreator/scripts/touchscreen-server.py
