@@ -2,22 +2,10 @@
 #!/opt/bin/sh
 set -eu
 
-# Other side (SoC / SBC), mDNS, API Server and Mode Monitor: asks, and installs only what is missing. Never fatal.
+# Other side (SoC / SBC), API Server and Mode Monitor: asks, and installs only what is missing. Never fatal.
 sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/scripts/oc-peer.sh" soc "${1:-}" || true
 
-# opencreator-mdns provides opencreatorsoc.local / opencreatorsbc.local.
-# New install: required. Update of an installed plugin: only a warning.
 PLUGINS_DIR="$(dirname -- "${OC_PLUGIN_DIR:-/usr/data/opencreator/plugins/this}")"
-if [ ! -f "$PLUGINS_DIR/opencreator-mdns/opencreator-plugin.json" ]; then
-    if [ "${1:-}" = "--update" ]; then
-        echo "WARNING: opencreator-mdns is not installed. Install it with:"
-        echo "  oc-plugin install https://github.com/pappicio/opencreator-mdns"
-    else
-        echo "ERROR: opencreator-mdns is required. Install it first, then retry:"
-        echo "  oc-plugin install https://github.com/pappicio/opencreator-mdns"
-        exit 1
-    fi
-fi
 
 PLUGIN_DIR="${OC_PLUGIN_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
 
@@ -49,6 +37,6 @@ echo
 echo "[Touchscreen Server] Installation completed."
 echo
 echo "Connect to the touchscreen server at:"
-echo "http://opencreatorsoc.local:8085"
+echo "http://$(ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1):8085"
 
 exit 0
